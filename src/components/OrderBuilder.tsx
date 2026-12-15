@@ -51,7 +51,7 @@ interface ChildDraft {
   includeSetB: boolean;
   selectedOptions: string[];
   customQtyA: Record<string, number>;
-  customSelectedB: string[];
+  customQtyB: Record<string, number>;
   expandedSetA: boolean;
   expandedSetB: boolean;
 }
@@ -74,7 +74,7 @@ function createEmptyChild(level: FormLevel = "F1"): ChildDraft {
     selectedOptions: [],
     customQtyA:
       level === "F4" || level === "F5" ? makeDefaultCustomA(level) : {},
-    customSelectedB: [],
+    customQtyB: {},
     expandedSetA: false,
     expandedSetB: false,
   };
@@ -87,12 +87,12 @@ function draftFromExistingParcel(parcel: ChildParcel): ChildDraft {
     rule.mode === "custom"
       ? Object.fromEntries(rule.setA.map((c) => [c.skuId, 0]))
       : {};
-  const customSelectedB: string[] = [];
+  const customQtyB: Record<string, number> = {};
 
   for (const item of parcel.items) {
     if (item.group === "option") selectedOptions.push(item.skuId);
     if (item.group === "custom_a") customQtyA[item.skuId] = item.orderedQty;
-    if (item.group === "custom_b") customSelectedB.push(item.skuId);
+    if (item.group === "custom_b") customQtyB[item.skuId] = item.orderedQty;
   }
 
   return {
@@ -106,7 +106,7 @@ function draftFromExistingParcel(parcel: ChildParcel): ChildDraft {
       parcel.includeSetB ?? parcel.items.some((i) => i.group === "set_b"),
     selectedOptions,
     customQtyA,
-    customSelectedB,
+    customQtyB,
     expandedSetA: false,
     expandedSetB: false,
   };
@@ -158,11 +158,10 @@ function buildParcelFromDraft(
       }
     }
     for (const modId of rule.customModulIds ?? []) {
-      if (draft.customSelectedB.includes(modId)) {
-        const sku = skuMap.get(modId);
-        if (sku && sku.active) {
-          items.push(buildLineItemFromSku(sku, 1, "custom_b"));
-        }
+      const qty = Math.max(0, Math.floor(draft.customQtyB[modId] ?? 0));
+      const sku = skuMap.get(modId);
+      if (sku && sku.active && qty > 0) {
+        items.push(buildLineItemFromSku(sku, qty, "custom_b"));
       }
     }
   }
@@ -282,7 +281,7 @@ export function OrderBuilder({
                 nextLevel === "F4" || nextLevel === "F5"
                   ? makeDefaultCustomA(nextLevel)
                   : {},
-              customSelectedB: [],
+              customQtyB: {},
             }
           : c
       )
@@ -311,14 +310,32 @@ export function OrderBuilder({
     setChildren((prev) =>
       prev.map((c) => {
         if (c.id !== childId) return c;
-        const exists = c.customSelectedB.includes(skuId);
+        const curr = c.customQtyB[skuId] ?? 0;
         return {
           ...c,
-          customSelectedB: exists
-            ? c.customSelectedB.filter((id) => id !== skuId)
-            : [...c.customSelectedB, skuId],
+          customQtyB: {
+            ...c.customQtyB,
+            [skuId]: curr > 0 ? 0 : 1,
+          },
         };
       })
+    );
+    setShortages([]);
+  };
+
+  const setCustomQtyB = (childId: string, skuId: string, qty: number) => {
+    setChildren((prev) =>
+      prev.map((c) =>
+        c.id === childId
+          ? {
+              ...c,
+              customQtyB: {
+                ...c.customQtyB,
+                [skuId]: Math.max(0, Math.min(50, Math.floor(qty))),
+              },
+            }
+          : c
+      )
     );
     setShortages([]);
   };
@@ -1154,11 +1171,11 @@ export function OrderBuilder({
                               );
                             }
                           );
-                          updateChild(child.id, {
-                            customSelectedB: Array.from(
-                              new Set([...child.customSelectedB, ...commonIds])
-                            ),
-                          });
+                          const nextB = { ...child.customQtyB };
+                          for (const id of commonIds) {
+                            if ((nextB[id] ?? 0) === 0) nextB[id] = 1;
+                          }
+                          updateChild(child.id, { customQtyB: nextB });
                         }}
                         className="rounded-lg bg-teal-50 px-2.5 py-1 text-xs font-semibold text-teal-800 hover:bg-teal-100"
                       >
@@ -1170,61 +1187,124 @@ export function OrderBuilder({
                       {(rule.customModulIds ?? []).map((skuId) => {
                         const sku = effectiveSkuMap.get(skuId);
                         if (!sku || !sku.active) return null;
-                        const checked = child.customSelectedB.includes(skuId);
+                        const qty = child.customQtyB[skuId] ?? 0;
+                        const checked = qty > 0;
                         const out = sku.stock <= 0;
                         return (
-                          <label
+                          <div
                             key={skuId}
-                            className={`flex items-start gap-2.5 rounded-xl border p-3 transition ${
+                            className={`rounded-xl border p-3 transition ${
                               out
-                                ? "border-slate-200 bg-slate-100/70 opacity-65 cursor-not-allowed"
+                                ? "border-slate-200 bg-slate-100/70 opacity-65"
                                 : checked
-                                  ? "border-teal-500 bg-teal-50/70 cursor-pointer"
-                                  : "border-slate-200 bg-white hover:border-teal-300 cursor-pointer"
+                                  ? "border-teal-500 bg-teal-50/70"
+                                  : "border-slate-200 bg-white hover:border-teal-300"
                             }`}
                           >
-                            <input
-                              type="checkbox"
-                              disabled={out}
-                              checked={checked}
-                              onChange={() => toggleCustomB(child.id, skuId)}
-                              className="mt-0.5 h-4 w-4 shrink-0 rounded accent-teal-700"
-                            />
-                            <div className="min-w-0 flex-1 text-xs">
-                              <div className="font-semibold text-slate-900 leading-snug">
-                                {lang === "zh" ? sku.nameZh : sku.nameMs}
-                              </div>
-                              {lang === "zh" && (
-                                <div className="text-[11px] text-slate-500">
-                                  {sku.nameMs}
+                            <label
+                              className={`flex items-start gap-2.5 ${
+                                out ? "cursor-not-allowed" : "cursor-pointer"
+                              }`}
+                            >
+                              <input
+                                type="checkbox"
+                                disabled={out}
+                                checked={checked}
+                                onChange={() => toggleCustomB(child.id, skuId)}
+                                className="mt-0.5 h-4 w-4 shrink-0 rounded accent-teal-700"
+                              />
+                              <div className="min-w-0 flex-1 text-xs">
+                                <div className="font-semibold text-slate-900 leading-snug">
+                                  {lang === "zh" ? sku.nameZh : sku.nameMs}
                                 </div>
-                              )}
-                              <div className="mt-1 flex flex-wrap items-center gap-1.5">
-                                <span className="font-bold text-teal-800">
-                                  RM {sku.price.toFixed(2)}
-                                </span>
-                                {sku.classHint && (
-                                  <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700">
-                                    {sku.classHint}
-                                  </span>
+                                {lang === "zh" && (
+                                  <div className="text-[11px] text-slate-500">
+                                    {sku.nameMs}
+                                  </div>
                                 )}
-                                {out ? (
-                                  <span className="rounded bg-rose-100 px-1.5 py-0.5 text-[10px] font-bold text-rose-700">
-                                    {text.outOfStock}
+                                <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                                  <span className="font-bold text-teal-800">
+                                    RM {sku.price.toFixed(2)}
                                   </span>
-                                ) : sku.stock <= 15 ? (
-                                  <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-800">
-                                    {text.lowStock} {sku.stock}
-                                  </span>
-                                ) : null}
-                              </div>
-                              {(sku.noteZh || sku.noteMs) && (
-                                <div className="mt-0.5 text-[11px] text-amber-700">
-                                  {lang === "zh" ? sku.noteZh : sku.noteMs}
+                                  {sku.classHint && (
+                                    <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700">
+                                      {sku.classHint}
+                                    </span>
+                                  )}
+                                  {out ? (
+                                    <span className="rounded bg-rose-100 px-1.5 py-0.5 text-[10px] font-bold text-rose-700">
+                                      {text.outOfStock}
+                                    </span>
+                                  ) : (
+                                    <span
+                                      className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                                        sku.stock <= 15
+                                          ? "bg-amber-100 text-amber-800"
+                                          : "bg-slate-100 text-slate-600"
+                                      }`}
+                                    >
+                                      {text.inStock} {sku.stock}
+                                    </span>
+                                  )}
                                 </div>
-                              )}
-                            </div>
-                          </label>
+                                {(sku.noteZh || sku.noteMs) && (
+                                  <div className="mt-0.5 text-[11px] text-amber-700">
+                                    {lang === "zh" ? sku.noteZh : sku.noteMs}
+                                  </div>
+                                )}
+                              </div>
+                            </label>
+
+                            {checked && !out && (
+                              <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-teal-200/70 pt-2">
+                                <span className="text-xs font-bold text-teal-900">
+                                  {lang === "zh" ? "数量" : "Kuantiti"} · RM{" "}
+                                  {(sku.price * qty).toFixed(2)}
+                                </span>
+                                <div className="flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    aria-label="Decrease book quantity"
+                                    onClick={() =>
+                                      setCustomQtyB(child.id, skuId, qty - 1)
+                                    }
+                                    className="flex h-8 w-8 items-center justify-center rounded-lg border border-teal-300 bg-white text-slate-800 hover:bg-teal-50"
+                                  >
+                                    <Minus className="h-3.5 w-3.5" />
+                                  </button>
+                                  <input
+                                    type="number"
+                                    inputMode="numeric"
+                                    min={1}
+                                    max={Math.min(50, sku.stock)}
+                                    value={qty}
+                                    onChange={(e) => {
+                                      const val = Math.floor(
+                                        Number(e.target.value) || 0
+                                      );
+                                      setCustomQtyB(
+                                        child.id,
+                                        skuId,
+                                        Math.min(sku.stock, val)
+                                      );
+                                    }}
+                                    className="h-8 w-12 rounded-lg border border-teal-300 bg-white text-center text-xs font-bold text-slate-900"
+                                  />
+                                  <button
+                                    type="button"
+                                    aria-label="Increase book quantity"
+                                    disabled={qty >= sku.stock || qty >= 50}
+                                    onClick={() =>
+                                      setCustomQtyB(child.id, skuId, qty + 1)
+                                    }
+                                    className="flex h-8 w-8 items-center justify-center rounded-lg border border-teal-300 bg-white text-slate-800 hover:bg-teal-50 disabled:opacity-40"
+                                  >
+                                    <Plus className="h-3.5 w-3.5" />
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+                          </div>
                         );
                       })}
                     </div>
