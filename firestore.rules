@@ -1,0 +1,526 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model — SMK Air Putih Koperasi Pre-Pack Pickup System
+// (Spark-Tier Single-Doc Inventory + Static GitHub Pages Architecture)
+// ===============================================================
+//
+// Collection: users
+// Document ID: {uid} (Firebase Auth UID)
+// Fields:
+//   - uid: string (required, immutable, matches document ID, 1..128 chars)
+//   - role: string (required, enum: 'parent' | 'staff' | 'admin'; self-creation restricted to 'parent', immutable for non-admin)
+//   - name: string (required, 1..120 chars)
+//   - phone: string (optional, canonical Malaysian digits e.g. '60121234567', 9..20 digits)
+//   - email: string (optional, valid email format, 3..254 chars; synthetic '<phone>@parent.smkap.local' for parents)
+//   - createdAt: int (required, immutable, epoch milliseconds)
+//
+// Document: inventory/live
+// Single-document public storefront stock map, inactive flags & announcement banner (zero PII).
+// Replaces legacy per-SKU and settings collections to cut reads by >95%.
+// Fields (individually optional except updatedAt to support { merge: true } partial admin writes):
+//   - stock: map<string, int> (optional, max 120 SKU entries; parent updates restricted to stock + updatedAt only)
+//   - inactive: map<string, bool> (optional, max 120 SKU entries; staff/admin only)
+//   - ordersPaused: bool (optional; staff/admin only)
+//   - bannerZh: string (optional, 0..1000 chars; staff/admin only)
+//   - bannerMs: string (optional, 0..1000 chars; staff/admin only)
+//   - updatedAt: int (required, epoch milliseconds)
+//
+// Document: counters/packingQueue
+// Public anonymous packing queue state (zero PII) — used by live queue display.
+// Fields:
+//   - lastNumber: int (required, 0..1000000, monotonically non-decreasing)
+//   - pendingNumbers: list<int> (required, 0..5000 entries)
+//
+// Collection: orders
+// Document ID: {orderId} (Firestore auto-ID)
+// Fields:
+//   - id: string (required, immutable, matches document ID, 1..128 chars)
+//   - queueNumber: int (required, immutable, 1..1000000)
+//   - queueCode: string (required, immutable, formatted '#001'..'#1000000', 4..8 chars)
+//   - parentUid: string (required, immutable, Auth UID for online or 'walkin_<phone>' for walk-in, 1..128 chars)
+//   - parentEmail: string (required, immutable, canonical lowercase '<601...@parent.smkap.local>', 3..254 chars; enables order recovery after Auth user deletion/re-registration)
+//   - parentName: string (required, 1..120 chars)
+//   - parentPhone: string (required, canonical digits, 9..20 digits)
+//   - status: string (required, enum: 'pending' | 'accepted' | 'ready' | 'completed' | 'cancelled')
+//   - parcels: list<ChildParcel> (required, 1..15 parcels, each with 1..60 OrderLineItem entries)
+//   - totalOrdered: number (required, int or float, 0..100000)
+//   - totalPacked: number (required, int or float, 0..100000)
+//   - hasAdjustments: bool (required)
+//   - whatsappNotified: bool (required)
+//   - whatsappNotifiedAt: int (optional, epoch ms)
+//   - needsUnpack: bool (required)
+//   - stockReturned: bool (required)
+//   - sheetSynced: bool (required)
+//   - labelPrinted: bool (required, initialized to false; immutable for parents)
+//   - labelPrintedAt: int (optional, epoch ms >= 0; immutable for parents)
+//   - paymentMethod: string (optional, enum: 'cash' | 'qr' | 'card')
+//   - source: string (required, immutable, enum: 'online' | 'walk_in')
+//   - cancelReason: string (optional, 0..300 chars)
+//   - cancelledBy: string (optional, enum: 'parent' | 'staff')
+//   - acceptedBy: string (optional, 1..120 chars)
+//   - completedBy: string (optional, 1..120 chars)
+//   - createdAt: int (required, immutable, epoch ms)
+//   - updatedAt: int (required, epoch ms)
+//   - acceptedAt: int (optional, epoch ms)
+//   - readyAt: int (optional, epoch ms)
+//   - completedAt: int (optional, epoch ms)
+//   - cancelledAt: int (optional, epoch ms)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Core Auth & RBAC Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function hasAuthEmail() {
+      return isAuthenticated() &&
+        'email' in request.auth.token &&
+        request.auth.token.email is string;
+    }
+
+    // Trusted role lookup: supports Firebase Auth custom claims first,
+    // then falls back to the locked-down users/{uid} document (where
+    // non-admins can never self-assign or escalate role).
+    function hasUserDoc() {
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function userDocRole() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role;
+    }
+
+    function isAdmin() {
+      return isAuthenticated() && (
+        ('role' in request.auth.token && request.auth.token.role == 'admin') ||
+        (hasUserDoc() && userDocRole() == 'admin')
+      );
+    }
+
+    function isStaffOrAdmin() {
+      return isAuthenticated() && (
+        ('role' in request.auth.token && request.auth.token.role in ['staff', 'admin']) ||
+        (hasUserDoc() && userDocRole() in ['staff', 'admin'])
+      );
+    }
+
+    function isParent() {
+      return isAuthenticated() && (
+        ('role' in request.auth.token && request.auth.token.role == 'parent') ||
+        (hasUserDoc() && userDocRole() == 'parent')
+      );
+    }
+
+    // Order ownership matches EITHER the original parentUid OR canonical lowercase parentEmail
+    // so parents seamlessly recover all previous orders if an Admin deletes their Auth user
+    // for a password reset and they re-register with the exact same phone number.
+    function isOrderOwner(orderData) {
+      return isAuthenticated() && (
+        orderData.parentUid == request.auth.uid ||
+        (hasAuthEmail() && orderData.parentEmail == request.auth.token.email.lower())
+      );
+    }
+
+    // ===============================================================
+    // Generic Validation Helper Functions
+    // ===============================================================
+
+    function uidUnchanged(uid) {
+      return request.resource.data.uid == uid;
+    }
+
+    function uidNotModified() {
+      return request.resource.data.uid == resource.data.uid;
+    }
+
+    function isValidEpochMs(val) {
+      return val is int && val > 0;
+    }
+
+    // Allow ±24h window around server time to tolerate minor client clock skew
+    // while preventing arbitrary historical/future timestamp spoofing.
+    function isReasonableEpochMs(val) {
+      return val is int &&
+        val >= request.time.toMillis() - 86400000 &&
+        val <= request.time.toMillis() + 86400000;
+    }
+
+    function isValidEmail(email) {
+      return email is string &&
+        email.size() >= 3 &&
+        email.size() <= 254 &&
+        email.matches('^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$');
+    }
+
+    function isValidPhone(phone) {
+      return phone is string &&
+        phone.size() >= 9 &&
+        phone.size() <= 20 &&
+        phone.matches('^[0-9]+$');
+    }
+
+    function ordersArePaused() {
+      return exists(/databases/$(database)/documents/inventory/live) &&
+        get(/databases/$(database)/documents/inventory/live).data.get('ordersPaused', false) == true;
+    }
+
+    // ===============================================================
+    // Domain Validators (Called ONCE in BOTH create and update rules)
+    // ===============================================================
+
+    function isValidUser(data, uid) {
+      return data.keys().hasAll(['uid', 'role', 'name', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'role', 'name', 'phone', 'email', 'createdAt']) &&
+        data.uid == uid && data.uid.size() >= 1 && data.uid.size() <= 128 &&
+        data.role in ['parent', 'staff', 'admin'] &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        (!('phone' in data) || isValidPhone(data.phone)) &&
+        (!('email' in data) || isValidEmail(data.email)) &&
+        isValidEpochMs(data.createdAt);
+    }
+
+    function isValidInventoryDoc(data) {
+      return data.keys().hasAll(['updatedAt']) &&
+        data.keys().hasOnly([
+          'stock', 'inactive', 'ordersPaused', 'bannerZh', 'bannerMs', 'updatedAt'
+        ]) &&
+        isValidEpochMs(data.updatedAt) &&
+        data.get('stock', {}) is map && data.get('stock', {}).size() <= 120 &&
+        data.get('inactive', {}) is map && data.get('inactive', {}).size() <= 120 &&
+        data.get('ordersPaused', false) is bool &&
+        data.get('bannerZh', '') is string && data.get('bannerZh', '').size() <= 1000 &&
+        data.get('bannerMs', '') is string && data.get('bannerMs', '').size() <= 1000;
+    }
+
+    function isValidPackingQueue(data) {
+      return data.keys().hasAll(['lastNumber', 'pendingNumbers']) &&
+        data.keys().hasOnly(['lastNumber', 'pendingNumbers']) &&
+        data.lastNumber is int && data.lastNumber >= 0 && data.lastNumber <= 1000000 &&
+        data.pendingNumbers is list && data.pendingNumbers.size() <= 5000;
+    }
+
+    function isValidParcel(p) {
+      return p is map &&
+        p.keys().hasOnly(['id', 'childName', 'className', 'formLevel', 'includeSetA', 'includeSetB', 'items']) &&
+        p.id is string && p.id.size() > 0 && p.id.size() <= 80 &&
+        p.childName is string && p.childName.size() > 0 && p.childName.size() <= 120 &&
+        p.className is string && p.className.size() <= 60 &&
+        p.formLevel in ['KP', 'F1', 'F2', 'F3', 'F4', 'F5'] &&
+        p.items is list && p.items.size() > 0 && p.items.size() <= 60 &&
+        p.items[0] is map &&
+        p.items[0].skuId is string && p.items[0].skuId.size() <= 64 &&
+        p.items[0].unitPrice is number && p.items[0].unitPrice >= 0 && p.items[0].unitPrice <= 10000 &&
+        p.items[0].orderedQty is int && p.items[0].orderedQty >= 1 && p.items[0].orderedQty <= 200 &&
+        p.items[0].packedQty is int && p.items[0].packedQty >= 0 && p.items[0].packedQty <= 200;
+    }
+
+    // Strict schema & type validation for Order (compact .get() checks keep total CEL
+    // expressions well below Firestore's 1,000-expression limit even on 60-item orders).
+    function isValidOrder(data, orderId) {
+      return data.keys().hasOnly([
+          'id', 'queueNumber', 'queueCode', 'parentUid', 'parentEmail', 'parentName', 'parentPhone',
+          'status', 'parcels', 'totalOrdered', 'totalPacked', 'hasAdjustments',
+          'whatsappNotified', 'whatsappNotifiedAt', 'needsUnpack', 'stockReturned', 'sheetSynced',
+          'labelPrinted', 'labelPrintedAt',
+          'paymentMethod', 'source', 'cancelReason', 'cancelledBy',
+          'acceptedBy', 'completedBy',
+          'createdAt', 'updatedAt', 'acceptedAt', 'readyAt', 'completedAt', 'cancelledAt'
+        ]) &&
+        data.id == orderId &&
+        data.queueNumber is int && data.queueNumber >= 1 && data.queueNumber <= 1000000 &&
+        data.queueCode is string && data.queueCode.size() >= 4 && data.queueCode.size() <= 8 &&
+        data.parentUid is string && data.parentUid.size() > 0 && data.parentUid.size() <= 128 &&
+        data.parentEmail is string && data.parentEmail.size() >= 3 && data.parentEmail.size() <= 254 &&
+        data.parentName is string && data.parentName.size() > 0 && data.parentName.size() <= 120 &&
+        data.parentPhone is string && data.parentPhone.size() >= 9 && data.parentPhone.size() <= 20 &&
+        data.status in ['pending', 'accepted', 'ready', 'completed', 'cancelled'] &&
+        data.parcels is list && data.parcels.size() > 0 && data.parcels.size() <= 15 &&
+        isValidParcel(data.parcels[0]) &&
+        data.totalOrdered is number && data.totalOrdered >= 0 && data.totalOrdered <= 100000 &&
+        data.totalPacked is number && data.totalPacked >= 0 && data.totalPacked <= 100000 &&
+        data.hasAdjustments is bool &&
+        data.whatsappNotified is bool &&
+        data.needsUnpack is bool &&
+        data.stockReturned is bool &&
+        data.sheetSynced is bool &&
+        data.labelPrinted is bool &&
+        data.source in ['online', 'walk_in'] &&
+        data.createdAt is int && data.createdAt > 0 &&
+        data.updatedAt is int && data.updatedAt > 0 &&
+        data.get('cancelReason', '') is string && data.get('cancelReason', '').size() <= 300 &&
+        data.get('cancelledBy', 'parent') in ['parent', 'staff'] &&
+        data.get('paymentMethod', 'cash') in ['cash', 'qr', 'card'] &&
+        data.get('acceptedBy', 'x') is string && data.get('acceptedBy', 'x').size() <= 120 &&
+        data.get('completedBy', 'x') is string && data.get('completedBy', 'x').size() <= 120 &&
+        data.get('whatsappNotifiedAt', 1) is int &&
+        data.get('labelPrintedAt', 0) is int && data.get('labelPrintedAt', 0) >= 0 &&
+        data.get('acceptedAt', 1) is int &&
+        data.get('readyAt', 1) is int &&
+        data.get('completedAt', 1) is int &&
+        data.get('cancelledAt', 1) is int;
+    }
+
+    // ===============================================================
+    // Business Logic & Transition Validators
+    // ===============================================================
+
+    // Parent update on inventory/live during atomic placeOrder / editPendingOrder / cancelOrder:
+    // ONLY 'stock' and 'updatedAt' may change (never 'inactive', 'ordersPaused', 'bannerZh', 'bannerMs').
+    // Prevents parents from wiping existing SKU stock entries.
+    function isValidParentInventoryUpdate() {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['stock', 'updatedAt']) &&
+        'stock' in request.resource.data &&
+        request.resource.data.stock is map &&
+        request.resource.data.stock.size() <= 120 &&
+        (!('stock' in resource.data) || request.resource.data.stock.size() >= resource.data.stock.size()) &&
+        isReasonableEpochMs(request.resource.data.updatedAt);
+    }
+
+    function isValidParentQueueUpdate() {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastNumber', 'pendingNumbers']) &&
+        request.resource.data.lastNumber >= resource.data.lastNumber && (
+          (
+            request.resource.data.lastNumber == resource.data.lastNumber + 1 &&
+            request.resource.data.pendingNumbers.size() == resource.data.pendingNumbers.size() + 1 &&
+            request.resource.data.pendingNumbers[request.resource.data.pendingNumbers.size() - 1] == request.resource.data.lastNumber &&
+            request.resource.data.pendingNumbers.hasAll(resource.data.pendingNumbers)
+          ) || (
+            request.resource.data.lastNumber == resource.data.lastNumber &&
+            resource.data.pendingNumbers.hasAll(request.resource.data.pendingNumbers) &&
+            request.resource.data.pendingNumbers.size() <= resource.data.pendingNumbers.size() &&
+            request.resource.data.pendingNumbers.size() >= resource.data.pendingNumbers.size() - 1
+          )
+        );
+    }
+
+    function isValidOrderQueueLink(queueNum) {
+      return existsAfter(/databases/$(database)/documents/counters/packingQueue) &&
+        getAfter(/databases/$(database)/documents/counters/packingQueue).data.lastNumber == queueNum && (
+          (!exists(/databases/$(database)/documents/counters/packingQueue) && queueNum == 1) ||
+          (exists(/databases/$(database)/documents/counters/packingQueue) &&
+            queueNum == get(/databases/$(database)/documents/counters/packingQueue).data.lastNumber + 1)
+        );
+    }
+
+    function isInitialPendingOrder(data) {
+      return data.status == 'pending' &&
+        data.queueCode.matches('^#[0-9]{3,7}$') &&
+        data.parentPhone.matches('^[0-9]+$') &&
+        data.needsUnpack == false &&
+        data.stockReturned == false &&
+        data.whatsappNotified == false &&
+        data.hasAdjustments == false &&
+        data.sheetSynced == false &&
+        data.labelPrinted == false &&
+        data.totalOrdered >= 0 &&
+        data.totalPacked == data.totalOrdered &&
+        isReasonableEpochMs(data.createdAt) &&
+        data.updatedAt == data.createdAt &&
+        !data.keys().hasAny([
+          'whatsappNotifiedAt', 'labelPrintedAt', 'paymentMethod', 'cancelReason', 'cancelledBy',
+          'acceptedBy', 'completedBy', 'acceptedAt', 'readyAt', 'completedAt', 'cancelledAt'
+        ]);
+    }
+
+    function orderCoreFieldsUnchanged(data, prev) {
+      return data.id == prev.id &&
+        data.parentUid == prev.parentUid &&
+        data.parentEmail == prev.parentEmail &&
+        data.queueNumber == prev.queueNumber &&
+        data.queueCode == prev.queueCode &&
+        data.source == prev.source &&
+        data.createdAt == prev.createdAt;
+    }
+
+    // Parent transition (a): Edit while pending
+    function isParentEditPending(data, prev) {
+      return prev.status == 'pending' &&
+        data.status == 'pending' &&
+        prev.whatsappNotified == false && data.whatsappNotified == false &&
+        prev.needsUnpack == false && data.needsUnpack == false &&
+        prev.stockReturned == false && data.stockReturned == false &&
+        data.hasAdjustments == false &&
+        data.sheetSynced == false &&
+        data.totalOrdered >= 0 &&
+        data.totalPacked == data.totalOrdered &&
+        data.diff(prev).affectedKeys().hasOnly([
+          'parcels', 'totalOrdered', 'totalPacked', 'hasAdjustments', 'sheetSynced', 'updatedAt'
+        ]);
+    }
+
+    // Parent transitions (b) & (c): Cancel while pending OR while accepted/ready
+    // Parcels, totals, and all non-cancel fields remain strictly immutable.
+    function isParentCancel(data, prev) {
+      return data.status == 'cancelled' &&
+        data.cancelledBy == 'parent' &&
+        data.sheetSynced == false &&
+        'cancelledAt' in data &&
+        (
+          (prev.status == 'pending' && data.needsUnpack == false && data.stockReturned == true) ||
+          ((prev.status == 'accepted' || prev.status == 'ready') && data.needsUnpack == true && data.stockReturned == false)
+        ) &&
+        data.diff(prev).affectedKeys().hasOnly([
+          'status', 'cancelledBy', 'cancelReason', 'needsUnpack', 'stockReturned', 'sheetSynced', 'cancelledAt', 'updatedAt'
+        ]);
+    }
+
+    function isParentOrderUpdateAllowed(data, prev) {
+      return isOrderOwner(prev) &&
+        data.parentName == prev.parentName &&
+        data.parentPhone == prev.parentPhone &&
+        isParent() &&
+        (isParentEditPending(data, prev) || isParentCancel(data, prev));
+    }
+
+    function isStaffOrderTransitionAllowed(data, prev) {
+      return (prev.status in ['pending', 'accepted', 'ready'] && data.status == prev.status) ||
+        (prev.status == 'pending' && data.status == 'accepted') ||
+        (prev.status == 'accepted' && data.status == 'ready') ||
+        (prev.status == 'ready' && data.status == 'completed' &&
+          'paymentMethod' in data && data.paymentMethod in ['cash', 'qr', 'card']) ||
+        (prev.status in ['pending', 'accepted', 'ready'] &&
+          data.status == 'cancelled' && data.cancelledBy == 'staff') ||
+        (prev.status == 'completed' && data.status == 'completed' &&
+          data.diff(prev).affectedKeys().hasOnly(['labelPrinted', 'labelPrintedAt', 'updatedAt'])) ||
+        (prev.status == 'cancelled' && data.status == 'cancelled' &&
+          prev.needsUnpack == true && prev.stockReturned == false &&
+          data.needsUnpack == false && data.stockReturned == true &&
+          data.diff(prev).affectedKeys().hasOnly(['needsUnpack', 'stockReturned', 'updatedAt']));
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // Users collection (contains PII: phone, email)
+    // - Self-read only for parents; staff/admin can read all profiles
+    // - Parents may ONLY self-create with role == 'parent' and update only 'name'
+    // - Only admin can create/update staff/admin user documents
+    match /users/{uid} {
+      allow read: if isOwner(uid) || isStaffOrAdmin();
+
+      allow create: if isAuthenticated() &&
+        isValidUser(request.resource.data, uid) &&
+        uidUnchanged(uid) &&
+        isReasonableEpochMs(request.resource.data.createdAt) && (
+          (isOwner(uid) && request.resource.data.role == 'parent') ||
+          isAdmin()
+        );
+
+      allow update: if isAuthenticated() &&
+        isValidUser(request.resource.data, uid) &&
+        uidNotModified() &&
+        request.resource.data.createdAt == resource.data.createdAt && (
+          (
+            isOwner(uid) &&
+            resource.data.role == 'parent' &&
+            request.resource.data.role == 'parent' &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name'])
+          ) ||
+          isAdmin()
+        );
+
+      allow delete: if false;
+    }
+
+    // Single-document live inventory & store controls (public storefront read, zero PII)
+    // - Initialized (created) ONLY by staff/admin via syncCatalogToInventory / admin controls
+    // - Staff/admin can update all fields; parents can ONLY update 'stock' and 'updatedAt'
+    match /inventory/live {
+      allow read: if true;
+
+      allow create: if isStaffOrAdmin() &&
+        isValidInventoryDoc(request.resource.data) &&
+        isReasonableEpochMs(request.resource.data.updatedAt);
+
+      allow update: if isAuthenticated() &&
+        isValidInventoryDoc(request.resource.data) && (
+          (isStaffOrAdmin() && isReasonableEpochMs(request.resource.data.updatedAt)) ||
+          (isParent() && isValidParentInventoryUpdate())
+        );
+
+      allow delete: if false;
+    }
+
+    // Public anonymous packing queue counter (single explicit doc, zero PII)
+    match /counters/packingQueue {
+      allow read: if true;
+
+      allow create: if isValidPackingQueue(request.resource.data) && (
+        isStaffOrAdmin() ||
+        (
+          isParent() &&
+          request.resource.data.lastNumber == 1 &&
+          request.resource.data.pendingNumbers == [1]
+        )
+      );
+
+      allow update: if isValidPackingQueue(request.resource.data) && (
+        (
+          isStaffOrAdmin() &&
+          request.resource.data.lastNumber >= resource.data.lastNumber
+        ) ||
+        (
+          isParent() &&
+          isValidParentQueueUpdate()
+        )
+      );
+
+      allow delete: if false;
+    }
+
+    // Orders collection (contains parent & child PII — strictly scoped)
+    match /orders/{orderId} {
+      // Ownership check first (matches parentUid OR canonical lowercase parentEmail)
+      allow read: if isOrderOwner(resource.data) || isStaffOrAdmin();
+
+      allow create: if isAuthenticated() &&
+        isValidOrder(request.resource.data, orderId) &&
+        isInitialPendingOrder(request.resource.data) && (
+          (
+            request.resource.data.parentUid == request.auth.uid &&
+            hasAuthEmail() &&
+            request.resource.data.parentEmail == request.auth.token.email.lower() &&
+            request.resource.data.source == 'online' &&
+            isParent() &&
+            !ordersArePaused() &&
+            isValidOrderQueueLink(request.resource.data.queueNumber)
+          ) ||
+          isStaffOrAdmin()
+        );
+
+      allow update: if isAuthenticated() &&
+        orderCoreFieldsUnchanged(request.resource.data, resource.data) &&
+        isValidOrder(request.resource.data, orderId) && (
+          (
+            request.resource.data.sheetSynced == true &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['sheetSynced']) &&
+            (isOrderOwner(resource.data) || isStaffOrAdmin())
+          ) || (
+            isReasonableEpochMs(request.resource.data.updatedAt) && (
+              isParentOrderUpdateAllowed(request.resource.data, resource.data) ||
+              (isStaffOrAdmin() && isStaffOrderTransitionAllowed(request.resource.data, resource.data))
+            )
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    // Default deny everything else (including legacy skus/settings and any subcollections)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

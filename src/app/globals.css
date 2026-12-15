@@ -1,0 +1,235 @@
+@import "tailwindcss";
+
+:root {
+  --surface: #f6f8fa;
+  --ink: #0f172a;
+  --accent: #0f4c5c;
+  --accent-strong: #093541;
+}
+
+body {
+  background: var(--surface);
+  color: var(--ink);
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
+    "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* ===== Modern Web Guidance: Native Modal Dialog Scroll Containment ===== */
+dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+dialog:modal {
+  overscroll-behavior: contain;
+  margin: auto;
+  max-width: min(92vw, 28rem);
+  width: 100%;
+  border: 0;
+  border-radius: 1rem;
+  padding: 0;
+  background: #ffffff;
+  box-shadow: 0 25px 50px -12px rgb(15 23 42 / 0.35);
+}
+
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background: rgb(15 23 42 / 0.55);
+  backdrop-filter: blur(2px);
+}
+
+/* ===== Modern Web Guidance: Validate Input After Interaction ===== */
+.field-input:is(:user-invalid, .user-invalid-fallback) {
+  border-color: #dc2626;
+  background-color: #fef2f2;
+}
+
+.field-input:is(:user-invalid, .user-invalid-fallback) + .field-error {
+  display: flex;
+}
+
+.field-input:user-valid {
+  border-color: #059669;
+}
+
+.field-error {
+  display: none;
+}
+
+/* ===== Modern Web Guidance: Single-row Accessible Tabs ===== */
+.koperasi-tablist {
+  display: flex;
+  overflow-x: auto;
+  scrollbar-width: none;
+  scroll-snap-type: inline proximity;
+  border-bottom: 1px solid #e2e8f0;
+  gap: 0.25rem;
+}
+
+.koperasi-tablist::-webkit-scrollbar {
+  display: none;
+}
+
+.koperasi-tab {
+  position: relative;
+  flex: none;
+  scroll-snap-align: start;
+  white-space: nowrap;
+  padding: 0.75rem 1rem;
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: #475569;
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+}
+
+.koperasi-tab:hover {
+  color: var(--accent);
+}
+
+.koperasi-tab[aria-selected="true"] {
+  color: var(--accent);
+}
+
+.koperasi-tab[aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 0;
+  border-block-end: 3px solid var(--accent);
+}
+
+/* ===== Modern Web Guidance: Responsive Container-Query Tables ===== */
+.table-wrapper {
+  overflow: auto;
+  max-inline-size: 100%;
+  max-block-size: min(620px, 72vh);
+  container-type: inline-size;
+  border: 1px solid #e2e8f0;
+  border-radius: 0.75rem;
+  background: #ffffff;
+}
+
+.responsive-data-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 0.875rem;
+}
+
+.responsive-data-table thead {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 2;
+  background: #f8fafc;
+}
+
+.responsive-data-table th,
+.responsive-data-table td {
+  padding: 0.65rem 0.75rem;
+  border-bottom: 1px solid #e2e8f0;
+  text-align: left;
+  vertical-align: middle;
+}
+
+.responsive-data-table tbody th {
+  position: sticky;
+  inset-inline-start: 0;
+  background: #ffffff;
+  z-index: 1;
+  font-weight: 600;
+}
+
+@container (width < 640px) {
+  .responsive-data-table,
+  .responsive-data-table thead,
+  .responsive-data-table tbody,
+  .responsive-data-table tr,
+  .responsive-data-table th,
+  .responsive-data-table td {
+    display: block;
+  }
+
+  .responsive-data-table thead {
+    display: none;
+  }
+
+  .responsive-data-table tr {
+    margin: 0.75rem;
+    border: 1px solid #cbd5e1;
+    border-radius: 0.75rem;
+    overflow: hidden;
+    background: #ffffff;
+  }
+
+  .responsive-data-table tbody th {
+    position: sticky;
+    inset-block-start: 0;
+    z-index: 2;
+    background: #f1f5f9;
+    border-bottom: 1px solid #cbd5e1;
+  }
+
+  .responsive-data-table td {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 0.75rem;
+    border-bottom: 1px solid #f1f5f9;
+  }
+
+  .responsive-data-table td::before {
+    content: attr(data-label);
+    font-weight: 600;
+    color: #475569;
+    flex-shrink: 0;
+  }
+}
+
+/* ===== 80mm Thermal Roll Receipt Print Layout ===== */
+.thermal-print-root {
+  display: none;
+}
+
+@media print {
+  @page {
+    size: 80mm auto;
+    margin: 2mm;
+  }
+
+  body {
+    background: #ffffff !important;
+    color: #000000 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+  }
+
+  .no-print {
+    display: none !important;
+  }
+
+  .thermal-print-root {
+    display: block !important;
+    width: 74mm !important;
+    margin: 0 auto !important;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Noto Sans SC",
+      monospace !important;
+    font-size: 11px !important;
+    line-height: 1.35 !important;
+    color: #000000 !important;
+  }
+
+  .thermal-slip {
+    width: 74mm !important;
+    padding-bottom: 6mm;
+    break-after: page;
+    page-break-after: always;
+  }
+
+  .thermal-slip:last-child {
+    break-after: auto;
+    page-break-after: auto;
+  }
+}
