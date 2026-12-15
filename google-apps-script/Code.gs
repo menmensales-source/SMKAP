@@ -250,10 +250,203 @@ function setupSheets() {
   sFin.autoResizeColumns(1, 10);
 }
 
-function doGet() {
-  return ContentService.createTextOutput(
-    JSON.stringify({ ok: true, service: "SMKAP Koperasi Sheet Sync (Daily + Cumulative)" })
-  ).setMimeType(ContentService.MimeType.JSON);
+function doGet(e) {
+  var params = (e && e.parameter) ? e.parameter : {};
+  if (params.action !== "report") {
+    return ContentService.createTextOutput(
+      JSON.stringify({ ok: true, service: "SMKAP Koperasi Sheet Sync (Daily + Report API)" })
+    ).setMimeType(ContentService.MimeType.JSON);
+  }
+
+  if (SYNC_SECRET && params.secret !== SYNC_SECRET) {
+    return ContentService.createTextOutput(
+      JSON.stringify({ ok: false, error: "UNAUTHORIZED" })
+    ).setMimeType(ContentService.MimeType.JSON);
+  }
+
+  try {
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var sOrders = getOrCreateSheet_(ss, SHEET_ORDERS);
+    var sItems = getOrCreateSheet_(ss, SHEET_ITEMS);
+
+    var todayMyt = getMalaysiaDateStr_(null);
+    var reqDate = (params.date || "TODAY").trim();
+    var filterDate = reqDate === "TODAY" ? todayMyt : reqDate; // "ALL" or "yyyy-mm-dd"
+
+    var summary = {
+      date: filterDate,
+      todayMyt: todayMyt,
+      completedTotal: 0,
+      cashTotal: 0,
+      qrTotal: 0,
+      cardTotal: 0,
+      readyTotal: 0,
+      acceptedTotal: 0,
+      packedTotal: 0,
+      completedCount: 0,
+      readyCount: 0,
+      acceptedCount: 0,
+      pendingCount: 0,
+      cancelledCount: 0,
+      totalBooksPacked: 0,
+      totalBooksCompleted: 0
+    };
+
+    var dateSet = {};
+    dateSet[todayMyt] = true;
+    var orderRowsOut = [];
+
+    var lastO = sOrders.getLastRow();
+    if (lastO >= 2) {
+      var oCols = Math.max(15, sOrders.getLastColumn());
+      var oVals = sOrders.getRange(2, 1, lastO - 1, oCols).getValues();
+      for (var i = 0; i < oVals.length; i++) {
+        var r = oVals[i];
+        var orderId = String(r[0] || "");
+        if (!orderId) continue;
+        var rowDate = String(r[14] || "").replace(/^'/, "").trim();
+        if (!rowDate) rowDate = getMalaysiaDateStr_(r[12]);
+        dateSet[rowDate] = true;
+
+        if (filterDate !== "ALL" && rowDate !== filterDate) continue;
+
+        var status = String(r[6] || "PENDING").toUpperCase();
+        var packedRm = Number(r[8] || 0);
+        var orderedRm = Number(r[7] || 0);
+        var pay = String(r[9] || "").toUpperCase();
+
+        if (status === "PENDING") {
+          summary.pendingCount++;
+        } else if (status === "CANCELLED") {
+          summary.cancelledCount++;
+        } else {
+          summary.packedTotal += packedRm;
+          if (status === "ACCEPTED") {
+            summary.acceptedCount++;
+            summary.acceptedTotal += packedRm;
+          } else if (status === "READY") {
+            summary.readyCount++;
+            summary.readyTotal += packedRm;
+          } else if (status === "COMPLETED") {
+            summary.completedCount++;
+            summary.completedTotal += packedRm;
+            if (pay === "CASH") summary.cashTotal += packedRm;
+            else if (pay === "QR") summary.qrTotal += packedRm;
+            else if (pay === "CARD") summary.cardTotal += packedRm;
+          }
+        }
+
+        orderRowsOut.push({
+          orderId: orderId,
+          queueCode: String(r[1] || ""),
+          phone: String(r[2] || "").replace(/^'/, ""),
+          parentName: String(r[3] || ""),
+          bagCount: Number(r[4] || 0),
+          customerStatus: String(r[5] || ""),
+          packingStatus: status,
+          totalOrdered: Math.round(orderedRm * 100) / 100,
+          totalPacked: Math.round(packedRm * 100) / 100,
+          paymentMethod: pay,
+          readableSummary: String(r[11] || ""),
+          date: rowDate
+        });
+      }
+    }
+
+    // Aggregate Item_Sales per SKU (strictly ACCEPTED + READY + COMPLETED!)
+    var itemAgg = {};
+    for (var k = 0; k < CATALOG_SUMMARY_ROWS.length; k++) {
+      var c = CATALOG_SUMMARY_ROWS[k];
+      itemAgg[c[0]] = {
+        skuId: c[0],
+        nameMs: c[1],
+        nameZh: c[2],
+        unitPrice: c[3],
+        packedQty: 0,
+        completedQty: 0,
+        packedRevenue: 0,
+        completedRevenue: 0
+      };
+    }
+
+    var lastI = sItems.getLastRow();
+    if (lastI >= 2) {
+      var iCols = Math.max(14, sItems.getLastColumn());
+      var iVals = sItems.getRange(2, 1, lastI - 1, iCols).getValues();
+      for (var j = 0; j < iVals.length; j++) {
+        var ir = iVals[j];
+        var st = String(ir[11] || "").toUpperCase();
+        if (st !== "ACCEPTED" && st !== "READY" && st !== "COMPLETED") continue;
+
+        var iDate = String(ir[13] || "").replace(/^'/, "").trim();
+        if (!iDate) iDate = todayMyt;
+        if (filterDate !== "ALL" && iDate !== filterDate) continue;
+
+        var code = String(ir[4] || "");
+        var qty = Number(ir[9] || 0);
+        var sub = Number(ir[10] || 0);
+        if (qty <= 0) continue;
+
+        if (!itemAgg[code]) {
+          itemAgg[code] = {
+            skuId: code,
+            nameMs: String(ir[5] || code),
+            nameZh: String(ir[6] || code),
+            unitPrice: Number(ir[7] || 0),
+            packedQty: 0,
+            completedQty: 0,
+            packedRevenue: 0,
+            completedRevenue: 0
+          };
+        }
+        itemAgg[code].packedQty += qty;
+        itemAgg[code].packedRevenue += sub;
+        summary.totalBooksPacked += qty;
+
+        if (st === "COMPLETED") {
+          itemAgg[code].completedQty += qty;
+          itemAgg[code].completedRevenue += sub;
+          summary.totalBooksCompleted += qty;
+        }
+      }
+    }
+
+    var itemTotals = [];
+    for (var key in itemAgg) {
+      if (itemAgg.hasOwnProperty(key)) {
+        var entry = itemAgg[key];
+        entry.packedRevenue = Math.round(entry.packedRevenue * 100) / 100;
+        entry.completedRevenue = Math.round(entry.completedRevenue * 100) / 100;
+        itemTotals.push(entry);
+      }
+    }
+
+    var round2 = function (v) { return Math.round(v * 100) / 100; };
+    summary.completedTotal = round2(summary.completedTotal);
+    summary.cashTotal = round2(summary.cashTotal);
+    summary.qrTotal = round2(summary.qrTotal);
+    summary.cardTotal = round2(summary.cardTotal);
+    summary.readyTotal = round2(summary.readyTotal);
+    summary.acceptedTotal = round2(summary.acceptedTotal);
+    summary.packedTotal = round2(summary.packedTotal);
+
+    var availableDates = Object.keys(dateSet).sort().reverse();
+    orderRowsOut.reverse();
+
+    return ContentService.createTextOutput(
+      JSON.stringify({
+        ok: true,
+        availableDates: availableDates,
+        summary: summary,
+        itemTotals: itemTotals,
+        orders: orderRowsOut
+      })
+    ).setMimeType(ContentService.MimeType.JSON);
+  } catch (err) {
+    return ContentService.createTextOutput(
+      JSON.stringify({ ok: false, error: String(err) })
+    ).setMimeType(ContentService.MimeType.JSON);
+  }
 }
 
 function doPost(e) {

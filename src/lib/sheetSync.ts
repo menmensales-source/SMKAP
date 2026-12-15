@@ -132,6 +132,124 @@ export const IS_SHEET_WEBHOOK_CONFIGURED = Boolean(
   process.env.NEXT_PUBLIC_SHEET_WEBHOOK_URL
 );
 
+export interface AccountReportSummary {
+  date: string;
+  todayMyt: string;
+  completedTotal: number;
+  cashTotal: number;
+  qrTotal: number;
+  cardTotal: number;
+  readyTotal: number;
+  acceptedTotal: number;
+  packedTotal: number;
+  completedCount: number;
+  readyCount: number;
+  acceptedCount: number;
+  pendingCount: number;
+  cancelledCount: number;
+  totalBooksPacked: number;
+  totalBooksCompleted: number;
+}
+
+export interface AccountReportItemTotal {
+  skuId: string;
+  nameMs: string;
+  nameZh: string;
+  unitPrice: number;
+  packedQty: number;
+  completedQty: number;
+  packedRevenue: number;
+  completedRevenue: number;
+}
+
+export interface AccountReportOrderRow {
+  orderId: string;
+  queueCode: string;
+  phone: string;
+  parentName: string;
+  bagCount: number;
+  customerStatus: string;
+  packingStatus: string;
+  totalOrdered: number;
+  totalPacked: number;
+  paymentMethod: string;
+  readableSummary: string;
+  date: string;
+}
+
+export interface AccountReportResponse {
+  ok: boolean;
+  needsScriptUpgrade?: boolean;
+  error?: string;
+  availableDates: string[];
+  summary?: AccountReportSummary;
+  itemTotals: AccountReportItemTotal[];
+  orders: AccountReportOrderRow[];
+}
+
+/**
+ * Fetch Daily / All-Time Account Report straight from Google Sheet (0 Firebase reads!).
+ */
+export async function fetchAccountReportFromSheet(
+  date: string = "TODAY"
+): Promise<AccountReportResponse> {
+  const baseUrl = process.env.NEXT_PUBLIC_SHEET_WEBHOOK_URL;
+  if (!baseUrl) {
+    return {
+      ok: false,
+      error: "SHEET_NOT_CONFIGURED",
+      availableDates: [],
+      itemTotals: [],
+      orders: [],
+    };
+  }
+
+  try {
+    const secret = process.env.NEXT_PUBLIC_SHEET_SYNC_SECRET || "";
+    const sep = baseUrl.includes("?") ? "&" : "?";
+    const url = `${baseUrl}${sep}action=report&date=${encodeURIComponent(date)}${secret ? `&secret=${encodeURIComponent(secret)}` : ""}`;
+    const res = await fetch(url, { cache: "no-store" });
+    if (!res.ok) {
+      return {
+        ok: false,
+        error: `HTTP ${res.status}`,
+        availableDates: [],
+        itemTotals: [],
+        orders: [],
+      };
+    }
+    const json = await res.json();
+    if (json && json.ok && !json.summary) {
+      return {
+        ok: false,
+        needsScriptUpgrade: true,
+        error: "NEEDS_SCRIPT_UPGRADE",
+        availableDates: [],
+        itemTotals: [],
+        orders: [],
+      };
+    }
+    return {
+      ok: Boolean(json?.ok),
+      error: json?.error,
+      availableDates: Array.isArray(json?.availableDates)
+        ? json.availableDates
+        : [],
+      summary: json?.summary,
+      itemTotals: Array.isArray(json?.itemTotals) ? json.itemTotals : [],
+      orders: Array.isArray(json?.orders) ? json.orders : [],
+    };
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : "NETWORK_ERROR",
+      availableDates: [],
+      itemTotals: [],
+      orders: [],
+    };
+  }
+}
+
 /**
  * Push an order to Google Apps Script Web App (`doPost`).
  * Uses text/plain (CORS simple request — avoids preflight failures on GitHub Pages!).

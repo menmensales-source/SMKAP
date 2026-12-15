@@ -21,6 +21,7 @@ import {
   UserPlus,
   XCircle,
 } from "lucide-react";
+import { AccountReportTab } from "@/components/AccountReportTab";
 import { useApp } from "@/components/AppProvider";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { OrderBuilder } from "@/components/OrderBuilder";
@@ -40,7 +41,7 @@ import {
 import { IS_DEMO_MODE, koperasiStore } from "@/lib/store";
 import type { FormLevel, Order, PaymentMethod } from "@/lib/types";
 
-type StaffTab = "packing" | "pickup" | "unpack" | "walkin" | "admin";
+type StaffTab = "packing" | "pickup" | "unpack" | "walkin" | "report" | "admin";
 
 export default function StaffPage() {
   const {
@@ -533,6 +534,17 @@ export default function StaffPage() {
           >
             <UserPlus className="h-4 w-4" />
             <span>代客下单</span>
+          </button>
+
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "report"}
+            onClick={() => setActiveTab("report")}
+            className="koperasi-tab inline-flex items-center gap-1.5"
+          >
+            <FileSpreadsheet className="h-4 w-4" />
+            <span>💰 财务报表 (Account)</span>
           </button>
 
           <button
@@ -1126,7 +1138,15 @@ export default function StaffPage() {
           </section>
         )}
 
-        {/* ===================== TAB 5: INVENTORY, SHEET SYNC & SETTINGS ===================== */}
+        {/* ===================== TAB 5: ACCOUNT REPORT (0 FIREBASE READS!) ===================== */}
+        {activeTab === "report" && (
+          <AccountReportTab
+            fallbackOrders={combinedForReport}
+            skus={skus}
+          />
+        )}
+
+        {/* ===================== TAB 6: INVENTORY, SHEET SYNC & SETTINGS ===================== */}
         {activeTab === "admin" && (
           <div className="space-y-6">
             {/* Google Sheet Finance & Catalog Sync Hub */}
