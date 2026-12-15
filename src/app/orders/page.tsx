@@ -30,18 +30,22 @@ function ParentOrdersContent() {
 
   const [orders, setOrders] = useState<Order[]>([]);
   const [loadingOrders, setLoadingOrders] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [cancelTarget, setCancelTarget] = useState<Order | null>(null);
   const [cancelling, setCancelling] = useState(false);
 
   const loadOrders = useCallback(async () => {
     if (!user || user.role !== "parent") return;
     setLoadingOrders(true);
+    setLoadError(null);
     try {
-      const [list] = await Promise.all([
-        koperasiStore.getParentOrders(user.email),
-        refreshInventoryAndCatalog(),
-      ]);
+      const list = await koperasiStore.getParentOrders(user.email);
       setOrders(list);
+      refreshInventoryAndCatalog().catch(() => {});
+    } catch (err: unknown) {
+      setLoadError(
+        err instanceof Error ? err.message : "Failed to load orders"
+      );
     } finally {
       setLoadingOrders(false);
     }
@@ -114,7 +118,16 @@ function ParentOrdersContent() {
         </div>
       </div>
 
-      {orders.length === 0 && !loadingOrders ? (
+      {loadError && (
+        <div
+          role="alert"
+          className="mb-4 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs font-semibold text-rose-800"
+        >
+          ❌ {loadError}
+        </div>
+      )}
+
+      {orders.length === 0 && !loadingOrders && !loadError ? (
         <div className="rounded-2xl border border-slate-200 bg-white p-10 text-center shadow-xs">
           <Package className="mx-auto h-10 w-10 text-slate-300" />
           <p className="mt-3 text-sm font-medium text-slate-600">

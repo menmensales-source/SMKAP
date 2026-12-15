@@ -12,7 +12,6 @@ import {
   getDocs,
   limit,
   onSnapshot,
-  orderBy,
   query,
   runTransaction,
   setDoc,
@@ -230,16 +229,17 @@ export const firebaseStore: KoperasiStore = {
   },
 
   // On-demand read of parent's own orders by canonical parentEmail (survives password reset!)
+  // Uses single-field filter + client sort so ZERO Firestore composite indexes are required!
   async getParentOrders(parentEmail) {
     const { db } = getFirebaseClient();
     const q = query(
       collection(db, "orders"),
-      where("parentEmail", "==", parentEmail.toLowerCase()),
-      orderBy("createdAt", "desc")
+      where("parentEmail", "==", parentEmail.toLowerCase())
     );
     const snap = await getDocs(q);
     const list: Order[] = [];
     snap.forEach((d) => list.push(d.data() as Order));
+    list.sort((a, b) => b.createdAt - a.createdAt);
     return list;
   },
 
@@ -287,16 +287,17 @@ export const firebaseStore: KoperasiStore = {
 
   async getRecentCompletedOrders(max = 30) {
     const { db } = getFirebaseClient();
+    // Single-field filter + client sort -> zero composite index required!
     const q = query(
       collection(db, "orders"),
       where("status", "==", "completed"),
-      orderBy("queueNumber", "desc"),
-      limit(max)
+      limit(200)
     );
     const snap = await getDocs(q);
     const list: Order[] = [];
     snap.forEach((d) => list.push(d.data() as Order));
-    return list;
+    list.sort((a, b) => b.queueNumber - a.queueNumber);
+    return list.slice(0, max);
   },
 
   async placeOrder(input: PlaceOrderInput) {
