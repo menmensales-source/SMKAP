@@ -2,21 +2,18 @@
  * =========================================================================
  * SMK Air Putih Koperasi 2027 — Google Sheets Auto-Finance & Order Sync
  * =========================================================================
- * Setup (2 minutes):
- * 1. Open a new Google Sheet -> Extensions -> Apps Script.
- * 2. Paste this entire file into Code.gs and click Save.
- * 3. Select function `setupSheets` at the top toolbar and click Run (grant permissions).
- *    -> Automatically creates 3 formatted tabs:
- *       - `Orders`          (1 row per order: phone, queue, statuses, totals, items_json)
- *       - `Item_Sales`      (auto-decoded: 1 row per book item, ordered vs packed qty)
- *       - `Finance_Summary` (pure SUMIFS formulas: POS totals + total sold qty for all 53 items!)
- * 4. Click Deploy -> New deployment -> Type: Web app
- *    - Execute as: Me
- *    - Who has access: Anyone
- * 5. Copy the Web App URL into `.env.local` (or GitHub Secret) as NEXT_PUBLIC_SHEET_WEBHOOK_URL.
+ * 3 Auto-maintained Tabs for Accounting (Zero manual decoding!):
+ *   1. `Orders`          — 1 row per order (queue, phone, statuses, totals, payment, Date MYT)
+ *   2. `Item_Sales`      — 1 row per book item (ordered vs packed qty, subtotal, reason, Date MYT)
+ *   3. `Finance_Summary` — Live SUMIFS formulas with BOTH "Today / Selected Date" AND "All-Time Cumulative"
+ *                          (POS Cash/QR/Card totals + exact copies sold per book for all 75 items!)
+ *
+ * How to update existing Apps Script without changing your /exec URL:
+ *   1. Paste this entire file into Code.gs and Save.
+ *   2. Run `setupSheets` once (updates headers & Finance_Summary formulas without deleting Orders/Item_Sales).
+ *   3. Click Deploy -> Manage deployments -> Edit (pencil icon) -> Version: New version -> Deploy.
  */
 
-// Optional shared secret (must match NEXT_PUBLIC_SHEET_SYNC_SECRET if set)
 var SYNC_SECRET = "";
 
 var SHEET_ORDERS = "Orders";
@@ -107,13 +104,20 @@ function getOrCreateSheet_(ss, name) {
   return sheet;
 }
 
+function getMalaysiaDateStr_(isoOrNow) {
+  var d = isoOrNow ? new Date(isoOrNow) : new Date();
+  if (isNaN(d.getTime())) d = new Date();
+  return Utilities.formatDate(d, "Asia/Kuala_Lumpur", "yyyy-MM-dd");
+}
+
 /**
- * Run this ONCE to initialize Orders, Item_Sales, and Finance_Summary with live formulas.
+ * Run this ONCE to set up / upgrade Orders, Item_Sales, and Finance_Summary.
+ * Safe to re-run: preserves existing rows in Orders & Item_Sales and backfills missing Date MYT.
  */
 function setupSheets() {
   var ss = SpreadsheetApp.getActiveSpreadsheet();
 
-  // 1. Orders sheet
+  // 1. Orders sheet (Column O = Date MYT for daily accounting filter)
   var sOrders = getOrCreateSheet_(ss, SHEET_ORDERS);
   var orderHeaders = [
     "Order ID",
@@ -129,12 +133,24 @@ function setupSheets() {
     "WA Notified",
     "Readable Summary",
     "Updated At",
-    "items_json (System)"
+    "items_json (System)",
+    "Date (MYT)"
   ];
   sOrders.getRange(1, 1, 1, orderHeaders.length).setValues([orderHeaders]).setFontWeight("bold").setBackground("#e2e8f0");
   sOrders.setFrozenRows(1);
 
-  // 2. Item_Sales sheet (auto-decoded 1 row per item)
+  // Backfill Date (MYT) on any existing order rows missing Column O
+  var lastOrderRow = sOrders.getLastRow();
+  if (lastOrderRow >= 2) {
+    var orderDates = sOrders.getRange(2, 13, lastOrderRow - 1, 3).getValues(); // M=Updated At, N=json, O=Date
+    for (var i = 0; i < orderDates.length; i++) {
+      if (!orderDates[i][2]) {
+        sOrders.getRange(i + 2, 15).setValue("'" + getMalaysiaDateStr_(orderDates[i][0]));
+      }
+    }
+  }
+
+  // 2. Item_Sales sheet (Column N = Date MYT)
   var sItems = getOrCreateSheet_(ss, SHEET_ITEMS);
   var itemHeaders = [
     "Order ID",
@@ -149,76 +165,97 @@ function setupSheets() {
     "Packed Qty",
     "Packed Subtotal RM",
     "Packing Status",
-    "Adjust Reason"
+    "Adjust Reason",
+    "Date (MYT)"
   ];
   sItems.getRange(1, 1, 1, itemHeaders.length).setValues([itemHeaders]).setFontWeight("bold").setBackground("#e2e8f0");
   sItems.setFrozenRows(1);
 
-  // 3. Finance_Summary sheet (zero manual decoding — 100% live SUMIFS formulas!)
+  var lastItemRow = sItems.getLastRow();
+  if (lastItemRow >= 2) {
+    var todayStr = getMalaysiaDateStr_(null);
+    var itemDates = sItems.getRange(2, 14, lastItemRow - 1, 1).getValues();
+    for (var j = 0; j < itemDates.length; j++) {
+      if (!itemDates[j][0]) {
+        sItems.getRange(j + 2, 14).setValue("'" + todayStr);
+      }
+    }
+  }
+
+  // 3. Finance_Summary sheet (Daily + Cumulative side by side — zero manual decoding!)
   var sFin = getOrCreateSheet_(ss, SHEET_FINANCE);
   sFin.clear();
 
-  sFin.getRange("A1:D1").setValues([["SMK Air Putih Koperasi 2027 — 财务实时总账 (自动排除 Pending 与 Cancelled)", "", "", ""]]).setFontWeight("bold").setFontSize(12);
+  sFin.getRange("A1:J1").setValues([["SMK Air Putih Koperasi 2027 — 财务每日 & 累计总账 (自动排除 Pending 与 Cancelled)", "", "", "", "", "", "", "", "", ""]]).setFontWeight("bold").setFontSize(12);
+
+  // Yellow Date Selector Cell B2 (defaults to TODAY in YYYY-MM-DD; edit to check any past day!)
+  sFin.getRange("A2:D2").setValues([["📅 查询日期 (改这里查任意一天):", '=TEXT(TODAY(),"yyyy-mm-dd")', "← 默认自动显示今天，可直接手改如 2026-12-21", ""]]);
+  sFin.getRange("A2").setFontWeight("bold");
+  sFin.getRange("B2").setFontWeight("bold").setBackground("#fef08a").setHorizontalAlignment("center");
 
   var kpiRows = [
-    ["指标 / Metric", "数值 (RM / 单)", "说明"],
-    ["已收款交货总额 (COMPLETED — 直接对 POS 机)", '=SUMIFS(Orders!I:I, Orders!G:G, "COMPLETED")', "总已收款金额"],
-    ["  ├─ 现金 Cash", '=SUMIFS(Orders!I:I, Orders!G:G, "COMPLETED", Orders!J:J, "CASH")', ""],
-    ["  ├─ 转账 DuitNow QR", '=SUMIFS(Orders!I:I, Orders!G:G, "COMPLETED", Orders!J:J, "QR")', ""],
-    ["  └─ 刷卡 Card", '=SUMIFS(Orders!I:I, Orders!G:G, "COMPLETED", Orders!J:J, "CARD")', ""],
-    ["已包好待取应收 (READY — 在 Pallet 上)", '=SUMIFS(Orders!I:I, Orders!G:G, "READY")', "待家长到校付款"],
-    ["实际已打包总值 (ACCEPTED + READY + COMPLETED)", '=SUMIFS(Orders!I:I, Orders!G:G, "ACCEPTED")+SUMIFS(Orders!I:I, Orders!G:G, "READY")+SUMIFS(Orders!I:I, Orders!G:G, "COMPLETED")', "严格只算实际已打包"],
-    ["已收款交货单数 (COMPLETED)", '=COUNTIF(Orders!G:G, "COMPLETED")', ""],
-    ["待取货单数 (READY)", '=COUNTIF(Orders!G:G, "READY")', ""],
-    ["待打包单数 (PENDING)", '=COUNTIF(Orders!G:G, "PENDING")', "不计入上方营收"]
+    ["财务指标 / Metric", "今日 / 指定日期 (B2)", "开卖以来累计 (全部)", "说明"],
+    ["已收款交货总额 (COMPLETED — 直接对 POS 机)", '=SUMIFS(Orders!I:I, Orders!G:G, "COMPLETED", Orders!O:O, $B$2)', '=SUMIFS(Orders!I:I, Orders!G:G, "COMPLETED")', "收银机每日核对总账"],
+    ["  ├─ 现金 Cash", '=SUMIFS(Orders!I:I, Orders!G:G, "COMPLETED", Orders!J:J, "CASH", Orders!O:O, $B$2)', '=SUMIFS(Orders!I:I, Orders!G:G, "COMPLETED", Orders!J:J, "CASH")', ""],
+    ["  ├─ 转账 DuitNow QR", '=SUMIFS(Orders!I:I, Orders!G:G, "COMPLETED", Orders!J:J, "QR", Orders!O:O, $B$2)', '=SUMIFS(Orders!I:I, Orders!G:G, "COMPLETED", Orders!J:J, "QR")', ""],
+    ["  └─ 刷卡 Card", '=SUMIFS(Orders!I:I, Orders!G:G, "COMPLETED", Orders!J:J, "CARD", Orders!O:O, $B$2)', '=SUMIFS(Orders!I:I, Orders!G:G, "COMPLETED", Orders!J:J, "CARD")', ""],
+    ["已包好待取应收 (READY — 在 Pallet 上)", '=SUMIFS(Orders!I:I, Orders!G:G, "READY", Orders!O:O, $B$2)', '=SUMIFS(Orders!I:I, Orders!G:G, "READY")', "已包好尚未付款"],
+    ["实际已打包总值 (ACCEPTED + READY + COMPLETED)", '=SUMIFS(Orders!I:I, Orders!G:G, "ACCEPTED", Orders!O:O, $B$2)+SUMIFS(Orders!I:I, Orders!G:G, "READY", Orders!O:O, $B$2)+SUMIFS(Orders!I:I, Orders!G:G, "COMPLETED", Orders!O:O, $B$2)', '=SUMIFS(Orders!I:I, Orders!G:G, "ACCEPTED")+SUMIFS(Orders!I:I, Orders!G:G, "READY")+SUMIFS(Orders!I:I, Orders!G:G, "COMPLETED")', "严格只算实际已打包"],
+    ["已收款交货单数 (COMPLETED)", '=COUNTIFS(Orders!G:G, "COMPLETED", Orders!O:O, $B$2)', '=COUNTIF(Orders!G:G, "COMPLETED")', ""],
+    ["待取货单数 (READY)", '=COUNTIFS(Orders!G:G, "READY", Orders!O:O, $B$2)', '=COUNTIF(Orders!G:G, "READY")', ""],
+    ["待打包单数 (PENDING)", '=COUNTIFS(Orders!G:G, "PENDING", Orders!O:O, $B$2)', '=COUNTIF(Orders!G:G, "PENDING")', "不计入上方营收"]
   ];
-  sFin.getRange(3, 1, kpiRows.length, 3).setValues(kpiRows);
-  sFin.getRange("A3:C3").setFontWeight("bold").setBackground("#0f4c5c").setFontColor("#ffffff");
-  sFin.getRange("B4:B9").setNumberFormat("#,##0.00");
+  sFin.getRange(4, 1, kpiRows.length, 4).setValues(kpiRows);
+  sFin.getRange("A4:D4").setFontWeight("bold").setBackground("#0f4c5c").setFontColor("#ffffff");
+  sFin.getRange("B5:C10").setNumberFormat("#,##0.00");
 
-  // Per-item packed sales summary table starting at Row 15
-  var startRow = 15;
+  // Per-item Daily & Cumulative Sales Table starting at Row 16
+  var startRow = 16;
   var tblHeaders = [
     "Item Code",
     "书名 (BM)",
     "书名 (中文)",
     "单价 (RM)",
-    "已打包总数 (ACCEPTED+READY+COMPLETED)",
-    "已收款总数 (COMPLETED)",
-    "已打包实收总金额 (RM)"
+    "今日已打包 (本)",
+    "今日已收款 (本)",
+    "今日实收额 (RM)",
+    "累计已打包 (本)",
+    "累计已收款 (本)",
+    "累计总金额 (RM)"
   ];
   sFin.getRange(startRow, 1, 1, tblHeaders.length).setValues([tblHeaders]).setFontWeight("bold").setBackground("#0f4c5c").setFontColor("#ffffff");
 
   var formulaRows = CATALOG_SUMMARY_ROWS.map(function (r, idx) {
     var rowNum = startRow + 1 + idx;
-    var codeCell = "A" + rowNum;
+    var c = "A" + rowNum;
     return [
       r[0],
       r[1],
       r[2],
       r[3],
-      '=SUMIFS(Item_Sales!J:J, Item_Sales!E:E, ' + codeCell + ', Item_Sales!L:L, "ACCEPTED")+SUMIFS(Item_Sales!J:J, Item_Sales!E:E, ' + codeCell + ', Item_Sales!L:L, "READY")+SUMIFS(Item_Sales!J:J, Item_Sales!E:E, ' + codeCell + ', Item_Sales!L:L, "COMPLETED")',
-      '=SUMIFS(Item_Sales!J:J, Item_Sales!E:E, ' + codeCell + ', Item_Sales!L:L, "COMPLETED")',
-      '=SUMIFS(Item_Sales!K:K, Item_Sales!E:E, ' + codeCell + ', Item_Sales!L:L, "ACCEPTED")+SUMIFS(Item_Sales!K:K, Item_Sales!E:E, ' + codeCell + ', Item_Sales!L:L, "READY")+SUMIFS(Item_Sales!K:K, Item_Sales!E:E, ' + codeCell + ', Item_Sales!L:L, "COMPLETED")'
+      '=SUMIFS(Item_Sales!J:J, Item_Sales!E:E, ' + c + ', Item_Sales!N:N, $B$2, Item_Sales!L:L, "ACCEPTED")+SUMIFS(Item_Sales!J:J, Item_Sales!E:E, ' + c + ', Item_Sales!N:N, $B$2, Item_Sales!L:L, "READY")+SUMIFS(Item_Sales!J:J, Item_Sales!E:E, ' + c + ', Item_Sales!N:N, $B$2, Item_Sales!L:L, "COMPLETED")',
+      '=SUMIFS(Item_Sales!J:J, Item_Sales!E:E, ' + c + ', Item_Sales!N:N, $B$2, Item_Sales!L:L, "COMPLETED")',
+      '=SUMIFS(Item_Sales!K:K, Item_Sales!E:E, ' + c + ', Item_Sales!N:N, $B$2, Item_Sales!L:L, "COMPLETED")',
+      '=SUMIFS(Item_Sales!J:J, Item_Sales!E:E, ' + c + ', Item_Sales!L:L, "ACCEPTED")+SUMIFS(Item_Sales!J:J, Item_Sales!E:E, ' + c + ', Item_Sales!L:L, "READY")+SUMIFS(Item_Sales!J:J, Item_Sales!E:E, ' + c + ', Item_Sales!L:L, "COMPLETED")',
+      '=SUMIFS(Item_Sales!J:J, Item_Sales!E:E, ' + c + ', Item_Sales!L:L, "COMPLETED")',
+      '=SUMIFS(Item_Sales!K:K, Item_Sales!E:E, ' + c + ', Item_Sales!L:L, "ACCEPTED")+SUMIFS(Item_Sales!K:K, Item_Sales!E:E, ' + c + ', Item_Sales!L:L, "READY")+SUMIFS(Item_Sales!K:K, Item_Sales!E:E, ' + c + ', Item_Sales!L:L, "COMPLETED")'
     ];
   });
 
-  sFin.getRange(startRow + 1, 1, formulaRows.length, 7).setValues(formulaRows);
+  sFin.getRange(startRow + 1, 1, formulaRows.length, 10).setValues(formulaRows);
   sFin.getRange(startRow + 1, 4, formulaRows.length, 1).setNumberFormat("#,##0.00");
   sFin.getRange(startRow + 1, 7, formulaRows.length, 1).setNumberFormat("#,##0.00");
-  sFin.autoResizeColumns(1, 7);
+  sFin.getRange(startRow + 1, 10, formulaRows.length, 1).setNumberFormat("#,##0.00");
+  sFin.getRange(startRow + 1, 5, formulaRows.length, 3).setBackground("#f0fdf4");
+  sFin.autoResizeColumns(1, 10);
 }
 
 function doGet() {
   return ContentService.createTextOutput(
-    JSON.stringify({ ok: true, service: "SMKAP Koperasi Sheet Sync" })
+    JSON.stringify({ ok: true, service: "SMKAP Koperasi Sheet Sync (Daily + Cumulative)" })
   ).setMimeType(ContentService.MimeType.JSON);
 }
 
-/**
- * Receives order upsert payload from GitHub Pages app (Content-Type: text/plain).
- * Idempotent: updates existing order row by Order ID and refreshes its decoded Item_Sales rows.
- */
 function doPost(e) {
   var lock = LockService.getScriptLock();
   try {
@@ -244,8 +281,8 @@ function doPost(e) {
     var ss = SpreadsheetApp.getActiveSpreadsheet();
     var sOrders = getOrCreateSheet_(ss, SHEET_ORDERS);
     var sItems = getOrCreateSheet_(ss, SHEET_ITEMS);
+    var actionDate = getMalaysiaDateStr_(o.updatedAt || null);
 
-    // 1. Upsert row in Orders tab by Order ID (Column A)
     var orderRow = [
       o.orderId,
       o.queueCode,
@@ -260,7 +297,8 @@ function doPost(e) {
       o.whatsappNotified || "NO",
       o.readableSummary || "",
       o.updatedAt || new Date().toISOString(),
-      o.itemsJson || "[]"
+      o.itemsJson || "[]",
+      "'" + actionDate
     ];
 
     var lastOrderRow = sOrders.getLastRow();
@@ -281,11 +319,10 @@ function doPost(e) {
       sOrders.appendRow(orderRow);
     }
 
-    // 2. Replace decoded rows for this Order ID in Item_Sales tab
+    // Replace decoded rows for this Order ID in Item_Sales tab
     var lastItemRow = sItems.getLastRow();
     if (lastItemRow >= 2) {
       var itemIds = sItems.getRange(2, 1, lastItemRow - 1, 1).getValues();
-      // Delete bottom-up so row indices don't shift
       for (var r = itemIds.length - 1; r >= 0; r--) {
         if (String(itemIds[r][0]) === String(o.orderId)) {
           sItems.deleteRow(r + 2);
@@ -308,15 +345,16 @@ function doPost(e) {
           Number(it.packedQty || 0),
           Number(it.packedSubtotal || 0),
           it.packingStatus,
-          it.reasonText || ""
+          it.reasonText || "",
+          "'" + actionDate
         ];
       });
       var insertAt = Math.max(2, sItems.getLastRow() + 1);
-      sItems.getRange(insertAt, 1, rowsToAdd.length, 13).setValues(rowsToAdd);
+      sItems.getRange(insertAt, 1, rowsToAdd.length, 14).setValues(rowsToAdd);
     }
 
     return ContentService.createTextOutput(
-      JSON.stringify({ ok: true, orderId: o.orderId })
+      JSON.stringify({ ok: true, orderId: o.orderId, date: actionDate })
     ).setMimeType(ContentService.MimeType.JSON);
   } catch (err) {
     return ContentService.createTextOutput(
